@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.WebSockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -81,12 +82,14 @@ internal class AgentConnectionWorker(IAgentStateStore stateStore, IPlatformInfoP
         }
 
         using var socket = new ClientWebSocket();
+        socket.Options.CollectHttpResponseDetails = true;
         ApplyCredentials(socket, state);
 
         var uri = BuildSocketUri(options.Value.OrchestratorUri);
         logger.LogInformation("Conectando con el orquestador en {Uri}", uri);
 
-        await socket.ConnectAsync(uri, stoppingToken);
+        if (!await TryConnectAsync(socket, uri, state, stoppingToken))
+            return false;
 
         using var channel = new BaionMessageChannel(socket);
         await channel.SendAsync<AgentToServerMessage>(BuildHello(state), stoppingToken);
@@ -184,6 +187,31 @@ internal class AgentConnectionWorker(IAgentStateStore stateStore, IPlatformInfoP
         }
     }
 
+    // Las credenciales se validan antes del upgrade: una credencial que el orquestador ya no reconoce
+    // vuelve como 401 en la petición HTTP, no como mensaje de rechazo. Sin descartarla, el agente
+    // reintentaría con ella para siempre y nunca volvería al token de instalación.
+    // Un 403 (servidor deshabilitado, tenant inactivo) no la invalida: se conserva y se reintenta.
+    private async Task<bool> TryConnectAsync(ClientWebSocket socket, Uri uri, AgentState state, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await socket.ConnectAsync(uri, stoppingToken);
+            return true;
+        }
+        catch (WebSocketException) when (socket.HttpStatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            logger.LogError("El orquestador rechazó las credenciales del agente ({Status})", (int)socket.HttpStatusCode);
+
+            if (state.IsEnrolled && socket.HttpStatusCode is HttpStatusCode.Unauthorized)
+            {
+                logger.LogWarning("Se descarta la credencial guardada; el próximo intento usará el token de instalación");
+                await stateStore.SaveAsync(state with { ServerId = null, AgentToken = null }, stoppingToken);
+            }
+
+            return false;
+        }
+    }
+
     // Si el orquestador ya no reconoce la credencial, se descarta para volver a enrolarse.
     private async Task HandleRejectionAsync(AgentState state, ConnectionRejectedMessage rejected, CancellationToken cancellationToken)
     {
@@ -198,6 +226,11 @@ internal class AgentConnectionWorker(IAgentStateStore stateStore, IPlatformInfoP
 
     private async Task PersistEnrollmentAsync(AgentState state, WelcomeMessage welcome, CancellationToken cancellationToken)
     {
+        // Entró con el token de instalación y no recibió credencial: seguirá dependiendo de ese token
+        // y dejará de conectar cuando caduque. Se avisa en voz alta para que no pase desapercibido.
+        if (!state.IsEnrolled && string.IsNullOrWhiteSpace(welcome.AgentToken))
+            logger.LogError("El orquestador aceptó el enrolamiento sin emitir credencial permanente; el agente dejará de conectar cuando caduque el token de instalación");
+
         if (string.IsNullOrWhiteSpace(welcome.AgentToken) && state.ServerId == welcome.ServerId)
             return;
 

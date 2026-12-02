@@ -33,7 +33,7 @@ internal class AgentEnrollmentService(IAgentRepository agents, ITenantContext te
         return InvalidCredentials;
     }
 
-    public async Task<Result<AgentSession>> CompleteHandshakeAsync(AgentCredentialContext context, HelloMessage hello, CancellationToken cancellationToken)
+    public async Task<Result<AgentSession>> CompleteHandshakeAsync(AgentCredentialContext context, HelloMessage hello, Func<AgentSession, bool> admit, CancellationToken cancellationToken)
     {
         if (hello.ProtocolVersion != BaionProtocol.Version)
             return Result<AgentSession>.Failure(Error.Validation("agent.protocol_mismatch", $"El agente habla el protocolo {hello.ProtocolVersion} y esta instancia el {BaionProtocol.Version}."));
@@ -56,6 +56,11 @@ internal class AgentEnrollmentService(IAgentRepository agents, ITenantContext te
             return Result<AgentSession>.Failure(Error.Unauthorized("agent.server_gone", "El servidor asociado a la credencial ya no existe."));
         }
 
+        // Reinstalar con un token de instalación válido no puede saltarse la desactivación del panel:
+        // por el camino de la credencial ya se comprueba al resolverla, por este hay que hacerlo aquí.
+        if (server is { Status: ServerStatus.Disabled })
+            return Result<AgentSession>.Failure(Error.Forbidden("agent.server_disabled", "El servidor está deshabilitado."));
+
         string? issuedToken = null;
 
         if (server is null)
@@ -65,9 +70,12 @@ internal class AgentEnrollmentService(IAgentRepository agents, ITenantContext te
             await agents.AddAsync(server);
             logger.LogInformation("Servidor {MachineId} enrolado en el tenant {TenantId}", hello.MachineId, context.TenantId);
         }
-        else if (server.AgentTokenHash is null)
+        else if (context.EnrollmentTokenId is not null)
         {
-            // Máquina ya conocida que llega con token de instalación: perdió su credencial y se le emite otra.
+            // Máquina ya conocida que llega con token de instalación: perdió su credencial (reinstalación,
+            // estado borrado) aunque la fila conserve el hash de la anterior, porque /etc/machine-id sobrevive.
+            // Se rota siempre: sin credencial nueva el agente seguiría entrando con el token de instalación
+            // y dejaría de conectar en cuanto caducara. La credencial anterior queda invalidada.
             issuedToken = AgentTokens.Generate();
             server.AgentTokenHash = AgentTokens.Hash(issuedToken);
         }
@@ -77,9 +85,16 @@ internal class AgentEnrollmentService(IAgentRepository agents, ITenantContext te
         if (context.EnrollmentTokenId is Guid enrollmentTokenId)
             await ConsumeEnrollmentTokenAsync(enrollmentTokenId, cancellationToken);
 
+        var session = new AgentSession(context.TenantId, server.Id, server.MaxConcurrentExecutions, settings.HeartbeatSeconds) { IssuedAgentToken = issuedToken };
+
+        // Si la conexión no llega a registrarse, guardar ahora invalidaría la credencial anterior y
+        // gastaría el token de instalación sin que nadie reciba la nueva: el agente quedaría fuera.
+        if (!admit(session))
+            return Result<AgentSession>.Failure(Error.Conflict("agent.already_connected", $"El servidor ya tiene una conexión activa en esta instancia: {hello.MachineId}"));
+
         await unitOfWork.SaveChangesAsync(cancellationToken);
 
-        return Result<AgentSession>.Success(new AgentSession(context.TenantId, server.Id, server.MaxConcurrentExecutions, settings.HeartbeatSeconds) { IssuedAgentToken = issuedToken });
+        return Result<AgentSession>.Success(session);
     }
 
     public async Task TouchAsync(Guid tenantId, Guid serverId, CancellationToken cancellationToken)

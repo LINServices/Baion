@@ -20,7 +20,11 @@ public interface IAgentEnrollmentService
     /// <summary>
     /// Registra o actualiza el servidor con los datos del saludo y abre la sesión.
     /// </summary>
-    Task<Result<AgentSession>> CompleteHandshakeAsync(AgentCredentialContext context, HelloMessage hello, CancellationToken cancellationToken);
+    /// <param name="admit">
+    /// Se invoca con la sesión ya resuelta y antes de guardar nada. Si devuelve false (el socket no pudo
+    /// registrarse), no se persiste ningún cambio: ni la credencial rotada ni el uso del token de instalación.
+    /// </param>
+    Task<Result<AgentSession>> CompleteHandshakeAsync(AgentCredentialContext context, HelloMessage hello, Func<AgentSession, bool> admit, CancellationToken cancellationToken);
 
     /// <summary>
     /// Refresca la última señal de vida del servidor.

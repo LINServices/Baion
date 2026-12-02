@@ -1,30 +1,93 @@
 name: Release del agente
 
-# Se dispara al empujar un tag de versión (v1.2.3): el nombre del tag es el de la release.
-# También se puede lanzar a mano desde la pestaña Actions, indicando la versión.
+# Se lanza solo al empujar a main cambios que afecten al agente, y publica la versión
+# siguiente a la última release: v0.4 → v0.5 → … → v0.9 → v1.0 (suma 0.1).
+# También responde a un tag empujado a mano (v1.2) y a una ejecución manual desde Actions,
+# donde la versión es opcional: vacía, se calcula igual que en el disparo automático.
+#
+# El tag lo crea la propia release con GITHUB_TOKEN, y los eventos de ese token no disparan
+# workflows: no hay bucle por el tag nuevo.
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+    paths:
+      - "src/Agent/**"
+      - "src/LIN.Cloud.Enterprise.Baion.Contracts/**"
+      - "deploy/**"
+      - ".github/workflows/release-agent.yml"
+      - "Directory.Build.props"
+      - "Directory.Packages.props"
+      - "nuget.config"
   workflow_dispatch:
     inputs:
       version:
-        description: "Tag/versión de la release (p. ej. v1.2.3). Se crea si no existe."
-        required: true
+        description: "Tag/versión de la release (p. ej. v1.2). Vacío = la siguiente (+0.1)."
+        required: false
         type: string
       prerelease:
         description: "Marcar la release como prerelease."
         required: false
         type: boolean
-        default: true
+        default: false
+
+# Dos pushes seguidos no pueden calcular la misma versión: las ejecuciones van en fila
+# y la segunda ve ya el tag que creó la primera.
+concurrency:
+  group: release-agent
+  cancel-in-progress: false
 
 # El job de release necesita permiso de escritura para crear la GitHub Release.
 permissions:
   contents: write
 
 jobs:
+  version:
+    name: Calcular la versión
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.calc.outputs.tag }}
+      number: ${{ steps.calc.outputs.number }}
+    steps:
+      - name: Checkout (con tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Siguiente versión
+        id: calc
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION:-}" ]]; then
+            tag="$INPUT_VERSION"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            tag="$REF_NAME"
+          else
+            # Solo cuentan los tags vMAYOR.MENOR; el resto (p. ej. v1.2.3-rc) se ignora.
+            last="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+            last="${last:-v0.0}"
+            IFS=. read -r major minor <<< "${last#v}"
+            minor=$((minor + 1))
+            if (( minor >= 10 )); then
+              major=$((major + 1))
+              minor=0
+            fi
+            tag="v${major}.${minor}"
+            echo "Última release: $last → nueva: $tag"
+          fi
+          [[ "$tag" == v* ]] || tag="v$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "number=${tag#v}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Publicar ${{ matrix.rid }}
+    needs: version
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -73,6 +136,7 @@ jobs:
           --runtime ${{ matrix.rid }}
           --self-contained true
           --no-restore
+          -p:Version=${{ needs.version.outputs.number }}
           --output "baion-agent-${{ matrix.rid }}/publish"
 
       - name: Marcar ejecutables (Linux)
@@ -100,7 +164,7 @@ jobs:
 
   release:
     name: Publicar la GitHub Release
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -124,9 +188,10 @@ jobs:
       - name: Crear la release y adjuntar los zips y scripts
         uses: softprops/action-gh-release@v2
         with:
-          # En push de tag lo toma de github.ref; en ejecución manual, del input.
-          tag_name: ${{ inputs.version || github.ref_name }}
-          name: ${{ inputs.version || github.ref_name }}
+          # Si el tag no existe, se crea sobre el commit que disparó la ejecución.
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           prerelease: ${{ inputs.prerelease || false }}
           files: |
             artifacts/*.zip

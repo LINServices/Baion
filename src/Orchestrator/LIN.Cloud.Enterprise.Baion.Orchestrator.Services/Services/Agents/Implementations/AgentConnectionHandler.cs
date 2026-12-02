@@ -29,19 +29,11 @@ internal class AgentConnectionHandler(IServiceScopeFactory scopeFactory, IAgentR
             return;
         }
 
-        var handshake = await CompleteHandshakeAsync(credentials, hello, cancellationToken);
+        var (handshake, connection) = await CompleteHandshakeAsync(channel, socket, credentials, hello, cancellationToken);
 
-        if (handshake is not { IsSuccess: true, Value: AgentSession session })
+        if (handshake is not { IsSuccess: true, Value: AgentSession session } || connection is null)
         {
             await RejectAsync(channel, socket, handshake.Error!.Code, handshake.Error.Message, cancellationToken);
-            return;
-        }
-
-        var connection = new WebSocketAgentConnection(session.TenantId, session.ServerId, channel, socket);
-
-        if (!registry.TryRegister(connection))
-        {
-            await RejectAsync(channel, socket, "agent.already_connected", $"El servidor ya tiene una conexión activa en esta instancia: {hello.MachineId}", cancellationToken);
             return;
         }
 
@@ -82,16 +74,43 @@ internal class AgentConnectionHandler(IServiceScopeFactory scopeFactory, IAgentR
 
     // Un fallo al registrar el servidor tiene que volver como rechazo con motivo, no como un socket que
     // muere de golpe: el agente reintentaría en bucle sin saber nunca qué le pasa.
-    private async Task<Result<AgentSession>> CompleteHandshakeAsync(AgentCredentialContext credentials, HelloMessage hello, CancellationToken cancellationToken)
+    // El socket se registra antes de guardar el handshake: si no cabe (ya hay otra conexión del mismo
+    // servidor aquí), no se persiste nada y la credencial vigente sigue valiendo.
+    private async Task<(Result<AgentSession> Handshake, WebSocketAgentConnection? Connection)> CompleteHandshakeAsync(BaionMessageChannel channel, WebSocket socket, AgentCredentialContext credentials, HelloMessage hello, CancellationToken cancellationToken)
     {
+        WebSocketAgentConnection? connection = null;
+
+        bool Admit(AgentSession session)
+        {
+            var candidata = new WebSocketAgentConnection(session.TenantId, session.ServerId, channel, socket);
+
+            if (!registry.TryRegister(candidata))
+                return false;
+
+            connection = candidata;
+            return true;
+        }
+
         try
         {
-            return await InScopeAsync(service => service.CompleteHandshakeAsync(credentials, hello, cancellationToken));
+            var handshake = await InScopeAsync(service => service.CompleteHandshakeAsync(credentials, hello, Admit, cancellationToken));
+
+            if (handshake.IsFailure && connection is not null)
+            {
+                registry.Remove(connection);
+                connection = null;
+            }
+
+            return (handshake, connection);
         }
         catch (Exception exception)
         {
+            // Se registró el socket pero no llegó a guardarse el handshake: se suelta el hueco.
+            if (connection is not null)
+                registry.Remove(connection);
+
             logger.LogError(exception, "Falló el registro del servidor {MachineId} del tenant {TenantId}", hello.MachineId, credentials.TenantId);
-            return Result<AgentSession>.Failure(Error.Unexpected("agent.handshake_failed", "El orquestador no pudo registrar el servidor."));
+            return (Result<AgentSession>.Failure(Error.Unexpected("agent.handshake_failed", "El orquestador no pudo registrar el servidor.")), null);
         }
     }
 

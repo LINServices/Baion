@@ -152,6 +152,77 @@ public class AgentHandshakeTests(OrchestratorFactory factory) : IClassFixture<Or
     }
 
     [Fact]
+    public async Task Reenrolamiento_DeUnaMaquinaConocida_EmiteCredencialNuevaQueNoDependeDelTokenDeInstalacion()
+    {
+        var tenantId = await CrearTenantAsync();
+        var token = await EmitirTokenDeInstalacionAsync(tenantId, maxUses: 5);
+        var machineId = NuevoMachineId();
+
+        var (primerSocket, primero) = await ConectarAsync(enrollmentToken: token, hello: NuevoSaludo(machineId));
+        primerSocket.Dispose();
+
+        // Reinstalación: el agente perdió su estado pero /etc/machine-id es el mismo.
+        var (segundoSocket, segundo) = await ConectarAsync(enrollmentToken: token, hello: NuevoSaludo(machineId));
+        segundoSocket.Dispose();
+
+        Assert.Equal(primero!.ServerId, segundo!.ServerId);
+        Assert.False(string.IsNullOrWhiteSpace(segundo.AgentToken));
+        Assert.NotEqual(primero.AgentToken, segundo.AgentToken);
+
+        // Sin token de instalación utilizable, la credencial nueva sigue valiendo y la anterior no.
+        await using (var scope = factory.CreateTenantScope(tenantId))
+        {
+            var almacenado = await scope.ServiceProvider.GetRequiredService<BaionDbContext>().EnrollmentTokens.SingleAsync();
+            Assert.True((await scope.ServiceProvider.GetRequiredService<IEnrollmentTokenService>().RevokeAsync(almacenado.Id, CancellationToken.None)).IsSuccess);
+        }
+
+        var (tercerSocket, reconexion) = await ConectarAsync(agentToken: segundo.AgentToken, hello: NuevoSaludo(machineId));
+
+        using (tercerSocket)
+        {
+            Assert.Equal(primero.ServerId, reconexion!.ServerId);
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => ConectarCrudoAsync(null, primero.AgentToken));
+        Assert.Contains(((int)HttpStatusCode.Unauthorized).ToString(), error.Message);
+    }
+
+    [Fact]
+    public async Task Reenrolamiento_RechazadoPorConexionYaActiva_NoRotaLaCredencialNiGastaElToken()
+    {
+        var tenantId = await CrearTenantAsync();
+        var token = await EmitirTokenDeInstalacionAsync(tenantId, maxUses: 5);
+        var machineId = NuevoMachineId();
+
+        // La conexión original sigue registrada (p. ej. un socket colgado de antes de reinstalar).
+        var (original, bienvenida) = await ConectarAsync(enrollmentToken: token, hello: NuevoSaludo(machineId));
+
+        using (original)
+        {
+            var hashOriginal = (await ObtenerServidorAsync(tenantId, bienvenida!.ServerId)).AgentTokenHash;
+
+            using var duplicado = await ConectarCrudoAsync(token, null);
+            var channel = new BaionMessageChannel(duplicado);
+            await channel.SendAsync<AgentToServerMessage>(NuevoSaludo(machineId), TestTimeout());
+            var respuesta = await channel.ReceiveAsync<ServerToAgentMessage>(TestTimeout());
+
+            var rechazo = Assert.IsType<ConnectionRejectedMessage>(respuesta);
+            Assert.Equal("agent.already_connected", rechazo.Code);
+
+            // Nada del intento rechazado se guardó: la credencial es la misma y el token solo se usó una vez.
+            Assert.Equal(hashOriginal, (await ObtenerServidorAsync(tenantId, bienvenida.ServerId)).AgentTokenHash);
+
+            await using var scope = factory.CreateTenantScope(tenantId);
+            var almacenado = await scope.ServiceProvider.GetRequiredService<BaionDbContext>().EnrollmentTokens.AsNoTracking().SingleAsync();
+            Assert.Equal(1, almacenado.UseCount);
+        }
+
+        // La credencial original sigue abriendo el socket.
+        using var conCredencial = await ConectarCrudoAsync(null, bienvenida.AgentToken);
+        Assert.Equal(WebSocketState.Open, conCredencial.State);
+    }
+
+    [Fact]
     public async Task Conexion_SinCredenciales_NoLlegaAAbrirElSocket()
     {
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => ConectarCrudoAsync(null, null));

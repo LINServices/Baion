@@ -87,6 +87,37 @@ public class ServerDeactivationTests(OrchestratorFactory factory) : IClassFixtur
     }
 
     [Fact]
+    public async Task Reenrolamiento_DeUnServidorDesactivado_SeRechazaSinReactivarloNiRotarLaCredencial()
+    {
+        var tenantId = await CrearTenantAsync();
+        var token = await EmitirTokenAsync(tenantId);
+        var machineId = NuevoMachineId();
+        var (socket, channel, welcome) = await ConectarAsync(token, machineId);
+
+        socket.Dispose();
+        channel.Dispose();
+
+        Assert.True((await DesactivarAsync(tenantId, welcome.ServerId)).IsSuccess);
+
+        // Reinstalación con un token de instalación válido: la misma máquina intenta volver a enrolarse.
+        using (var reintento = await ConectarCrudoAsync(enrollmentToken: token))
+        using (var canal = new BaionMessageChannel(reintento))
+        {
+            var hello = new HelloMessage(BaionProtocol.Version, ServerPlatform.Linux, "linux-x64", "1.0.0", $"host-{machineId[..8]}", machineId, 4, 8_000_000_000);
+            await canal.SendAsync<AgentToServerMessage>(hello, TestTimeout());
+
+            var rechazo = Assert.IsType<ConnectionRejectedMessage>(await canal.ReceiveAsync<ServerToAgentMessage>(TestTimeout()));
+            Assert.Equal("agent.server_disabled", rechazo.Code);
+        }
+
+        Assert.Equal(ServerStatus.Disabled, (await ObtenerServidorAsync(tenantId, welcome.ServerId)).Status);
+
+        // La credencial original sigue siendo la del servidor: devuelve 403 (deshabilitado), no 401 (rotada).
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => ConectarCrudoAsync(agentToken: welcome.AgentToken));
+        Assert.Contains(((int)HttpStatusCode.Forbidden).ToString(), error.Message);
+    }
+
+    [Fact]
     public async Task Reactivar_DevuelveElServidorAOffline_YSuAgenteVuelveAEntrar()
     {
         var tenantId = await CrearTenantAsync();
